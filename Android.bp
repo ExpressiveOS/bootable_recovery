@@ -194,7 +194,6 @@ cc_binary {
         "minadbd",
         "mke2fs.conf.recovery",
         "mke2fs.recovery",
-        "mkshrc.recovery",
         "reboot.recovery",
         "recovery_deps",
         "ueventd.rc.recovery",
@@ -267,9 +266,6 @@ phony {
     name: "recovery_deps",
     recovery: true,
     required: [
-        "e2fsck.recovery",
-        "resize2fs.recovery",
-        "tune2fs.recovery",
         "mkfs.erofs.recovery",
         "dump.erofs.recovery",
         "fsck.erofs.recovery",

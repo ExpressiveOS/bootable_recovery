@@ -46,8 +46,6 @@
 #include <android-base/strings.h>
 #include <android-base/unique_fd.h>
 
-#include "bootloader_message/bootloader_message.h"
-#include "install/snapshot_utils.h"
 #include "install/spl_check.h"
 #include "install/wipe_data.h"
 #include "install/wipe_device.h"
@@ -63,9 +61,6 @@
 
 using namespace std::chrono_literals;
 
-bool ask_to_ab_reboot(Device* device);
-bool ask_to_cancel_ota(Device* device);
-
 static constexpr int kRecoveryApiVersion = 3;
 // We define RECOVERY_API_VERSION in Android.mk, which will be picked up by build system and packed
 // into target_files.zip. Assert the version defined in code and in Android.mk are consistent.
@@ -75,7 +70,7 @@ static_assert(kRecoveryApiVersion == RECOVERY_API_VERSION, "Mismatching recovery
 static constexpr int VERIFICATION_PROGRESS_TIME = 60;
 static constexpr float VERIFICATION_PROGRESS_FRACTION = 0.25;
 // The charater used to separate dynamic fingerprints. e.x. sargo|aosp-sargo
-#define FINGERPRING_SEPARATOR "|"
+static const char* FINGERPRING_SEPARATOR = "|";
 static constexpr auto&& RELEASE_KEYS_TAG = "release-keys";
 // If brick packages are smaller than |MEMORY_PACKAGE_LIMIT|, read the entire package into memory
 static constexpr size_t MEMORY_PACKAGE_LIMIT = 1024 * 1024;
@@ -90,6 +85,7 @@ bool ReadMetadataFromPackage(ZipArchiveHandle zip, std::map<std::string, std::st
   static constexpr const char* METADATA_PATH = "META-INF/com/android/metadata";
   ZipEntry64 entry;
   if (FindEntry(zip, METADATA_PATH, &entry) != 0) {
+    LOG(ERROR) << "Failed to find " << METADATA_PATH;
     return false;
   }
 
@@ -195,7 +191,7 @@ static bool CheckAbSpecificMetadata(const std::map<std::string, std::string>& me
   }
   const auto post_build = get_value(metadata, "post-build");
   const auto build_fingerprint = android::base::Tokenize(post_build, "/");
-  if (!build_fingerprint.empty() && android::base::GetProperty("ro.build.type", "") == "user") {
+  if (!build_fingerprint.empty()) {
     const auto& post_build_tag = build_fingerprint.back();
     const auto build_tag = android::base::GetProperty("ro.build.tags", "");
     if (build_tag != post_build_tag) {
@@ -225,7 +221,7 @@ bool CheckPackageMetadata(const std::map<std::string, std::string>& metadata, Ot
   auto device = android::base::GetProperty("ro.product.device", "");
   auto pkg_device = get_value(metadata, "pre-device");
   // device name can be a | separated list, so need to check
-  if (pkg_device.empty() || !isInStringList(device, pkg_device, FINGERPRING_SEPARATOR ":" ",")) {
+  if (pkg_device.empty() || !isInStringList(device, pkg_device, FINGERPRING_SEPARATOR)) {
     LOG(ERROR) << "Package is for product " << pkg_device << " but expected " << device;
     return false;
   }
@@ -277,6 +273,7 @@ static std::string ExtractPayloadProperties(ZipArchiveHandle zip) {
   static constexpr const char* AB_OTA_PAYLOAD_PROPERTIES = "payload_properties.txt";
   ZipEntry64 properties_entry;
   if (FindEntry(zip, AB_OTA_PAYLOAD_PROPERTIES, &properties_entry) != 0) {
+    LOG(ERROR) << "Failed to find " << AB_OTA_PAYLOAD_PROPERTIES;
     return {};
   }
   auto properties_entry_length = properties_entry.uncompressed_length;
@@ -314,11 +311,11 @@ bool SetUpAbUpdateCommands(const std::string& package, ZipArchiveHandle zip, int
     LOG(ERROR) << "Failed to find " << AB_OTA_PAYLOAD;
     return false;
   }
-  uint64_t payload_offset = payload_entry.offset;
+  long payload_offset = payload_entry.offset;
   *cmd = {
     "/system/bin/update_engine_sideload",
     "--payload=file://" + package,
-    android::base::StringPrintf("--offset=%" PRIu64, payload_offset),
+    android::base::StringPrintf("--offset=%ld", payload_offset),
     "--headers=" + std::string(payload_properties.begin(), payload_properties.end()),
     android::base::StringPrintf("--status_fd=%d", status_fd),
   };
@@ -394,16 +391,12 @@ static InstallResult TryUpdateBinary(Package* package, bool* wipe_cache,
   auto ui = device->GetUI();
   std::map<std::string, std::string> metadata;
   auto zip = package->GetZipArchiveHandle();
-  bool has_metadata = ReadMetadataFromPackage(zip, &metadata);
-
-  const bool package_is_ab = has_metadata && get_value(metadata, "ota-type") == OtaTypeToString(OtaType::AB);
-  if (package_is_ab && !IsCancelUpdateSafe(device)) {
-    if (!IsCancelUpdateSafe(device)) {
-      if (!ask_to_cancel_ota(device)) {
-        return INSTALL_ERROR;
-      }
-    }
+  if (!ReadMetadataFromPackage(zip, &metadata)) {
+    LOG(ERROR) << "Failed to parse metadata in the zip file";
+    return INSTALL_CORRUPT;
   }
+
+  const bool package_is_ab = get_value(metadata, "ota-type") == OtaTypeToString(OtaType::AB);
   const bool package_is_brick = get_value(metadata, "ota-type") == OtaTypeToString(OtaType::BRICK);
   if (package_is_brick) {
     LOG(INFO) << "Installing a brick package";
@@ -418,21 +411,13 @@ static InstallResult TryUpdateBinary(Package* package, bool* wipe_cache,
     return WipeAbDevice(device, package) ? INSTALL_SUCCESS : INSTALL_ERROR;
   }
   bool device_supports_ab = android::base::GetBoolProperty("ro.build.ab_update", false);
-  bool ab_device_supports_nonab = true;
+  bool ab_device_supports_nonab =
+      android::base::GetBoolProperty("ro.virtual_ab.allow_non_ab", false);
   bool device_only_supports_ab = device_supports_ab && !ab_device_supports_nonab;
-  bool device_supports_virtual_ab = android::base::GetBoolProperty("ro.virtual_ab.enabled", false);
 
   const auto current_spl = android::base::GetProperty("ro.build.version.security_patch", "");
   if (ViolatesSPLDowngrade(zip, current_spl)) {
     LOG(ERROR) << "Denying OTA because it's SPL downgrade";
-    return INSTALL_ERROR;
-  }
-
-  static bool ab_package_installed = false;
-  if (ab_package_installed) {
-    if (ask_to_ab_reboot(device)) {
-      return INSTALL_REBOOT_RECOVERY;
-    }
     return INSTALL_ERROR;
   }
 
@@ -449,15 +434,6 @@ static InstallResult TryUpdateBinary(Package* package, bool* wipe_cache,
       log_buffer->push_back(android::base::StringPrintf("error: %d", kUpdateBinaryCommandFailure));
       return INSTALL_ERROR;
     }
-  }
-
-  if (!package_is_ab && !logical_partitions_mapped()) {
-    CreateSnapshotPartitions();
-    map_logical_partitions();
-  } else if (package_is_ab && device_supports_virtual_ab && logical_partitions_mapped()) {
-    LOG(ERROR) << "Logical partitions are mapped. "
-               << "Please reboot recovery before installing an OTA update.";
-    return INSTALL_ERROR;
   }
 
   ReadSourceTargetBuild(metadata, log_buffer);
@@ -621,11 +597,7 @@ static InstallResult TryUpdateBinary(Package* package, bool* wipe_cache,
     LOG(FATAL) << "Invalid status code " << status;
   }
   if (package_is_ab) {
-    ab_package_installed = true;
     PerformPowerwashIfRequired(zip, device);
-    if (!ui->IsSideloadAutoReboot() && ask_to_ab_reboot(device)) {
-      return INSTALL_REBOOT_RECOVERY;
-    }
   }
 
   return INSTALL_SUCCESS;
@@ -799,15 +771,28 @@ bool SetupPackageMount(const std::string& package_path, bool* should_use_fuse) {
   *should_use_fuse = true;
   if (package_path[0] == '@') {
     auto block_map_path = package_path.substr(1);
-    if (ensure_path_mounted(block_map_path) != 0) {
-      LOG(ERROR) << "Failed to mount " << block_map_path;
-      return false;
-    }
-
     if (!CheckPathCanonical(block_map_path)) {
       LOG(ERROR) << "Block map path " << package_path << " not canonical, abort installation.";
       return false;
     }
+
+    if (ensure_path_mounted(block_map_path) != 0) {
+      LOG(ERROR) << "Failed to mount " << block_map_path;
+      return false;
+    }
+    auto block_map_data = BlockMapData::ParseBlockMapFile(block_map_path);
+    if (!CheckPathCanonical(block_map_data.path())) {
+      LOG(ERROR) << "Block map " << package_path << " contains non-canonical path "
+                 << block_map_data.path() << " abort installation.";
+      return false;
+    }
+    if (!BlockDevHasFstab(block_map_data.path())) {
+      LOG(ERROR) << "Block device " << block_map_path
+                 << " does not have corresponding fstab. This might be an external device, "
+                    "aborting installation.";
+      return false;
+    }
+
     // uncrypt only produces block map only if the package stays on /data.
     *should_use_fuse = false;
     return true;

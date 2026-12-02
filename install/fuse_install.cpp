@@ -25,7 +25,6 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -40,11 +39,7 @@
 #include "install/install.h"
 #include "recovery_utils/roots.h"
 
-namespace fs = std::filesystem;
-
-using android::volmgr::VolumeInfo;
-using android::volmgr::VolumeManager;
-
+static constexpr const char* SDCARD_ROOT = "/sdcard";
 // How long (in seconds) we wait for the fuse-provided package file to
 // appear, before timing out.
 static constexpr int SDCARD_INSTALL_TIMEOUT = 10;
@@ -60,8 +55,11 @@ static void SetSdcardUpdateBootloaderMessage() {
 }
 
 // Returns the selected filename, or an empty string.
-std::string BrowseDirectory(const std::string& path, Device* device, RecoveryUI* ui) {
-  if (access(path.c_str(), R_OK | X_OK)) {
+static std::string BrowseDirectory(const std::string& path, Device* device, RecoveryUI* ui) {
+  ensure_path_mounted(path);
+
+  std::unique_ptr<DIR, decltype(&closedir)> d(opendir(path.c_str()), closedir);
+  if (!d) {
     PLOG(ERROR) << "error opening " << path;
     return "";
   }
@@ -69,19 +67,17 @@ std::string BrowseDirectory(const std::string& path, Device* device, RecoveryUI*
   std::vector<std::string> dirs;
   std::vector<std::string> entries{ "../" };  // "../" is always the first entry.
 
-  for (const auto& entry : fs::directory_iterator(path)) {
-    std::string name = entry.path().filename().string();
+  dirent* de;
+  while ((de = readdir(d.get())) != nullptr) {
+    std::string name(de->d_name);
 
-    // Skip "." and ".." entries.
-    if (name == "." || name == "..") continue;
-
-    if (entry.is_directory()) {
+    if (de->d_type == DT_DIR) {
+      // Skip "." and ".." entries.
+      if (name == "." || name == "..") continue;
       dirs.push_back(name + "/");
-    } else if (entry.is_regular_file()) {
-      if (android::base::EndsWithIgnoreCase(name, ".zip") ||
-          android::base::EndsWithIgnoreCase(name, ".map")) {
-        entries.push_back(name);
-      }
+    } else if (de->d_type == DT_REG && (android::base::EndsWithIgnoreCase(name, ".zip") ||
+                                        android::base::EndsWithIgnoreCase(name, ".map"))) {
+      entries.push_back(name);
     }
   }
 
@@ -103,15 +99,12 @@ std::string BrowseDirectory(const std::string& path, Device* device, RecoveryUI*
     if (chosen_item == static_cast<size_t>(RecoveryUI::KeyError::INTERRUPTED)) {
       return "";
     }
-    if (chosen_item == Device::kGoHome) {
-      return "@";
-    }
-    if (chosen_item == Device::kGoBack || chosen_item == 0) {
-      // Go up but continue browsing (if the caller is browse_directory).
-      return "";
-    }
 
     const std::string& item = entries[chosen_item];
+    if (chosen_item == 0) {
+      // Go up but continue browsing (if the caller is BrowseDirectory).
+      return "";
+    }
 
     std::string new_path = path + "/" + item;
     if (new_path.back() == '/') {
@@ -142,6 +135,12 @@ static bool StartInstallPackageFuse(std::string_view path) {
   if (!fuse_data_provider || !fuse_data_provider->Valid()) {
     LOG(ERROR) << "Failed to create fuse data provider.";
     return false;
+  }
+
+  if (android::base::StartsWith(path, SDCARD_ROOT)) {
+    // The installation process expects to find the sdcard unmounted. Unmount it with MNT_DETACH so
+    // that our open file continues to work but new references see it as unmounted.
+    umount2(SDCARD_ROOT, MNT_DETACH);
   }
 
   return run_fuse_sideload(std::move(fuse_data_provider)) == 0;
@@ -206,16 +205,18 @@ InstallResult InstallWithFuseFromPath(std::string_view path, Device* device) {
   return result;
 }
 
-InstallResult ApplyFromStorage(Device* device, VolumeInfo& vi) {
+InstallResult ApplyFromSdcard(Device* device) {
   auto ui = device->GetUI();
-  if (!VolumeManager::Instance()->volumeMount(vi.mId)) {
-    return INSTALL_NONE;
+  if (ensure_path_mounted(SDCARD_ROOT) != 0) {
+    LOG(ERROR) << "\n-- Couldn't mount " << SDCARD_ROOT << ".\n";
+    return INSTALL_ERROR;
   }
 
-  std::string path = BrowseDirectory(vi.mPath, device, ui);
+  std::string path = BrowseDirectory(SDCARD_ROOT, device, ui);
   if (path.empty()) {
-    VolumeManager::Instance()->volumeUnmount(vi.mId);
-    return INSTALL_NONE;
+    LOG(ERROR) << "\n-- No package file selected.\n";
+    ensure_path_unmounted(SDCARD_ROOT);
+    return INSTALL_ERROR;
   }
 
   // Hint the install function to read from a block map file.
@@ -227,7 +228,6 @@ InstallResult ApplyFromStorage(Device* device, VolumeInfo& vi) {
   SetSdcardUpdateBootloaderMessage();
 
   auto result = InstallWithFuseFromPath(path, device);
-
-  VolumeManager::Instance()->volumeUnmount(vi.mId);
+  ensure_path_unmounted(SDCARD_ROOT);
   return result;
 }

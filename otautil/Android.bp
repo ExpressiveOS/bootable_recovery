@@ -41,7 +41,6 @@ cc_library_static {
         "rangeset.cpp",
         "sysutil.cpp",
         "verifier.cpp",
-        "ziputil.cpp",
     ],
 
     shared_libs: [

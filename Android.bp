@@ -1,5 +1,4 @@
 // Copyright (C) 2018 The Android Open Source Project
-// Copyright (C) 2019 The LineageOS Project
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -69,8 +68,6 @@ recovery_cc_defaults {
                 "-D_FILE_OFFSET_BITS=64",
                 // Must be the same as RECOVERY_API_VERSION.
                 "-DRECOVERY_API_VERSION=%s",
-                "-Wall",
-                "-Werror",
             ],
         },
     },
@@ -121,7 +118,6 @@ cc_defaults {
         "liblog",
         "libprotobuf-cpp-lite",
         "libziparchive",
-        "libvolume_manager",
     ],
 
     static_libs: [
@@ -175,7 +171,6 @@ cc_binary {
 
     srcs: [
         "recovery_main.cpp",
-        "volclient.cpp",
     ],
 
     shared_libs: [
@@ -196,7 +191,6 @@ cc_binary {
         "minadbd",
         "mke2fs.conf.recovery",
         "mke2fs.recovery",
-        "reboot.recovery",
         "recovery_deps",
         "ueventd.rc.recovery",
     ],

@@ -1,3 +1,4 @@
+#include <algorithm>
 /*
  * Copyright (C) 2015 The Android Open Source Project
  * Copyright (C) 2019 The LineageOS Project
